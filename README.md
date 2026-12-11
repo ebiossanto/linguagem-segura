@@ -90,10 +90,13 @@ recuperação:     69 + 1 + 2 = 72 < 256      →  trigger limpa, estado estáve
 
 1. **Layout 64 bits** — mapa de registradores do RTL coincide com a Seção 1
    (inclui `ORIGIN_REG[43:32]`, campos de 10 bits, saturação em 1023).
-2. **Sistema de unidades** — `κ = 1e20` normaliza joules → unidades adimensionais;
-   `α`, `γ` declaradas como parâmetros de projeto, não medições físicas.
-3. **Prova** — `λ_a` usa `min()` (como no código); `ψ` é limitado por clamp
-   `ψ_max = 1/(2(1+e^α))`, tornando Lyapunov válida para qualquer ω.
+2. **Métrica descartada** — Landauer/`Φ`/`E_canc`/`ψ_max` e as constantes
+   `k_B`, `K_NORM`, `α`, `γ` saíram do código; `λ_damage` é agora o erro
+   absoluto real contra ground truth `BigFloat` 256 bits (Caminho A).
+3. **Prova reescrita** — Lema 1 (sob margem factível `r_min > u`, a mitigação
+   sempre dispara e restaura `R* ≥ r_min/u`) + Teorema de invariância
+   (`R* > 1` é preservado por indução); validação empírica com 2000
+   operações aleatórias no testset *"propriedade global"*.
 4. **Caminho A** — `λ_damage` deixou de ser contador de entropia fictícia e passou
    a ser o erro absoluto real contra ground truth `BigFloat` 256 bits; a
    mitigação recalcula o payload (`T(exact)`) em vez de contrair um número
@@ -102,4 +105,5 @@ recuperação:     69 + 1 + 2 = 72 < 256      →  trigger limpa, estado estáve
    `|x| < λ_adapt/u` (impossível em cadeias que crescem); agora herda a margem
    relativa `min()` dos operandos e aplica-a à magnitude do resultado.
 6. **PoC Python** — `precision_loss` era tautologia (sempre `0.1`); agora emula
-   arredondamento float32 via `struct`.
+   arredondamento float32 via `struct` e mede o erro real contra `float` double
+   (ground truth), com mitigação por recálculo — validado em execução.

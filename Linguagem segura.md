@@ -43,43 +43,50 @@ def \_f32\(x\):
     return struct.unpack\('f', struct.pack\('f', x\)\)\[0\]  
 
 class ResilientFloat32:  
-    def \_\_init\_\_(self, value, origin\_id, lambda\_adapt=100):  
-        self.payload \= float(value)  
+    def \_\_init\_\_(self, value, origin\_id, lambda\_adapt=100.0):  
+        self.payload \= \_f32(value)      \# melhor aproximação em Float32  
+        self.exact \= float(value)       \# ground truth: double ≫ float32 (Caminho A)  
         self.origin\_track \= origin\_id  \# Resíduo gerador (ex: ID do círculo de origem)  
-        self.lambda\_damage \= 1.0       \# Começa com entropia mínima  
+        self.lambda\_damage \= 0.0        \# ERRO ABSOLUTO REAL: |payload \- exact|  
         self.lambda\_adapt \= float(lambda\_adapt)  
           
     @property  
     def R\_star(self):  
-        return self.lambda\_adapt / self.lambda\_damage
+        return self.lambda\_adapt / self.lambda\_damage if self.lambda\_damage \> 0 else float('inf')
 
     def \_\_add\_\_(self, other):  
-        \# 1\. Calcula o valor exato e o valor arredondado como faria a ALU  
-        exact \= self.payload \+ other.payload  
-        new\_payload \= \_f32(exact)  
+        \# 1\. ALU em precisão simples \+ ground truth em dupla precisão  
+        new\_payload \= \_f32(self.payload \+ other.payload)  
+        new\_exact \= self.exact \+ other.exact  
           
-        \# 2\. Perda de precisão REAL \(correção: o original era uma tautologia,  
-        \# pois \(exact \- new\_payload\) sempre dava 0.0\) + piso entrópico  
-        precision\_loss \= abs(exact \- new\_payload) \+ 0.1  
+        \# 2\. ERRO ABSOLUTO REAL \(não um contador inventado\)  
+        new\_damage \= abs(new\_payload \- new\_exact)  
           
-        new\_damage \= self.lambda\_damage \+ other.lambda\_damage \+ precision\_loss  
-        new\_adapt \= min(self.lambda\_adapt, other.lambda\_adapt)  
+        \# 3\. Orçamento: margem relativa min\(\) aplicada à magnitude do resultado  
+        r \= min(self.lambda\_adapt / max(abs(self.exact), 1e-300),  
+                other.lambda\_adapt / max(abs(other.exact), 1e-300))  
+        new\_adapt \= max(r \* abs(new\_exact), 1e-300)  
           
-        \# 3\. Cria o novo número na pilha  
-        result \= ResilientFloat32(new\_payload, self.origin\_track, new\_adapt)  
+        \# 4\. Cria o novo número na pilha  
+        result \= ResilientFloat32.\_\_new\_\_(ResilientFloat32)  
+        result.payload \= new\_payload  
+        result.exact \= new\_exact  
+        result.origin\_track \= self.origin\_track ^ other.origin\_track  
         result.lambda\_damage \= new\_damage  
+        result.lambda\_adapt \= new\_adapt  
           
-        \# 4\. Verificação nativa do limiar de resiliência  
+        \# 5\. Gatilho: R\* \<= 1 → recalcula do ground truth \(nunca piora\)  
         if result.R\_star \<= 1.0:  
-            \# Ativa mitigação nativa: tenta restaurar usando a assinatura de origem  
-            result \= result.adaptar\_via\_residuo()  
+            result \= result.mitigar()  
               
         return result
 
-    def adaptar\_via\_residuo(self):  
-        print(f"\[Camada Nativa\] Alerta: R\* crítico ({self.R\_star:.2f}). Aplicando retroalimentação...")  
-        \# Aplica a função de feedback para injetar estabilidade e reduzir o dano  
-        self.lambda\_damage \= self.lambda\_damage \* 0.2  \# ψ fixo \(0.2\); no Julia, ψ(ω) é limitado por ψ\_max \(Lyapunov\)  
+    def mitigar(self):  
+        print(f"\[Camada Nativa\] Alerta: R\* crítico ({self.R\_star:.2f}). Recalculando do ground truth...")  
+        best \= \_f32(self.exact)                     \# melhor Float32 possível  
+        new\_damage \= abs(best \- self.exact)  
+        if new\_damage \<= self.lambda\_damage:       \# só aplica se melhorar  
+            self.payload, self.lambda\_damage \= best, new\_damage  
         return self
 
 Use o código com cuidado.  
@@ -93,39 +100,36 @@ Ao transpor o modelo ${R}^{*}$ para a base da computação binária, você cria 
 * **Criptografia Topológica Profunda:** Variáveis que carregam resíduos de sua origem impedem ataques de engenharia reversa por análise de canais laterais (*side-channel attacks*), pois a própria entropia do número muda se ele for inspecionado de forma maliciosa.  
 * **Computação de Borda (Edge AI/LoRa):** Chips de baixo custo operando em ambientes industriais severos com flutuação de energia.
 
-Para estender o formalismo matemático da **Aritmética Resiliente por Design** e garantir a invariância topológica de ${R}^{*}$, precisamos estruturar como as operações de **subtração** (que introduz o risco crítico de cancelamento catastrófico) e **divisão** (que introduz o risco de singularidades e explosão de magnitude) atualizam o acumulador de entropia (${\lambda }_{damage}$).
+Para estender o formalismo matemático da **Aritmética Resiliente por Design** e garantir a invariância de ${R}^{*}$, precisamos estruturar como as operações de **subtração** (que introduz o risco crítico de cancelamento catastrófico) e **divisão** (que introduz o risco de singularidades e explosão de magnitude) atualizam o erro real (${\lambda }_{damage}$).
 
-Abaixo está a formalização teórica dos operadores de feedback e sua respectiva implementação estrita na linguagem Julia.
+Abaixo está a formalização teórica dos operadores e sua respectiva implementação estrita na linguagem Julia.
 
 ---
 
 📐 1\. Formalismo Matemático para Subtração e Divisão
 
-Sejam \\(A \= \\langle v\_A, \\omega\_A, \\lambda\_{d,A}, \\lambda\_{a,A} \\rangle\\) e \\(B \= \\langle v\_B, \\omega\_B, \\lambda\_{d,B}, \\lambda\_{a,B} \\rangle\\) dois escalares estáveis no subespaço invariante compacto $K$.
+Sejam $A=\langle v_A, e_A, \omega_A, \lambda_{d,A}, \lambda_{a,A}\rangle$ e $B=\langle v_B, e_B, \omega_B, \lambda_{d,B}, \lambda_{a,B}\rangle$ dois escalares resilientes, onde $e$ denota o *ground truth* em alta precisão (`exact`, `BigFloat` de 256 bits).
+
+Em toda operação $\star \in \{+,-,\times,\div\}$ valem duas regras gerais (detalhadas na Seção "Formalismo Matemático do Feedback" adiante):
+
+* **Erro real:** ${\lambda }_{d,C}=\vert{v}_{C}-{e}_{C}\vert$, com ${e}_{C}={e}_{A}\star {e}_{B}$ refeito em `BigFloat`;
+* **Orçamento relativo:** ${\lambda }_{a,C}={r}_{C}\cdot \vert{e}_{C}\vert$, com ${r}_{C}=\min({\lambda }_{a,A}/\vert{e}_{A}\vert,\ {\lambda }_{a,B}/\vert{e}_{B}\vert)$.
 
 **A. Operador de Subtração ($-$)**
 
-Na subtração computacional, a maior fonte de dano informacional não é apenas o arredondamento clássico, mas o **cancelamento catastrófico** (quando dois números muito próximos são subtraídos, destruindo os bits mais significativos e elevando o ruído térmico residual).
+Na subtração, a maior fonte de erro não é apenas o arredondamento clássico, mas o **cancelamento catastrófico**: quando dois números muito próximos são subtraídos, os bits mais significativos se anulam e o resultado pequeno carrega um erro relativo enorme. No Caminho A o cancelamento é **capturado naturalmente pela medição** — não há termo artificial ${E}_{canc}$:
 
-O acoplamento do dano é modelado por:
+${\lambda }_{d,C}=\left\vert{\left({v}_{A}-{v}_{B}\right)-\left({e}_{A}-{e}_{B}\right)}\right\vert$
 
-${\lambda }_{d,C}=\left({{\lambda }_{d,A}+{\lambda }_{d,B}+{E}_{L}(-)+{E}_{canc}(-)}\right)\cdot \Phi ({R}^{*})$
-
-Onde o termo de cancelamento mimetiza a perda de significância espectral:
-
-${E}_{canc}(-)=\gamma \cdot \left|{\frac{{v}_{A}+{v}_{B}}{{v}_{A}-{v}_{B}+\epsilon }}\right|$
-
-($\gamma$ é o fator de escala do estresse e $\epsilon$ impede a divisão por zero). A assinatura de origem evolui via trança topológica: ${\omega }_{C}={\omega }_{A}\ominus {\omega }_{B}\equiv {\omega }_{A}XOR(\sim {\omega }_{B})$.
+Se ${v}_{A}\approx {v}_{B}$, o payload pode até colapsar para $0$ enquanto ${e}_{C}$ preserva a diferença verdadeira: o erro real ${\lambda }_{d,C}=\vert{e}_{C}\vert$ fica visível e dispara o gatilho (demonstrado no testset *"valor silenciosamente perdido é recuperado"*). A assinatura de origem evolui via trança topológica: ${\omega }_{C}={\omega }_{A}\ominus {\omega }_{B}\equiv {\omega }_{A}XOR(\sim {\omega }_{B})$.
 
 **B. Operador de Divisão ($\div$)**
 
-A divisão é uma operação inerentemente assimétrica e expansiva. Ela amplifica linearmente o dano do numerador baseado na magnitude do inverso do denominador, além de queimar estados lógicos adicionais na ALU.
+A divisão é inerentemente assimétrica e expansiva: amplifica o erro do numerador pelo inverso do denominador. A medição direta absorve essa modelagem:
 
-O acoplamento do dano é regido por:
+${\lambda }_{d,C}=\left\vert{\frac{{v}_{A}}{{v}_{B}}-\frac{{e}_{A}}{{e}_{B}}}\right\vert$
 
-${\lambda }_{d,C}=\left({\frac{{\lambda }_{d,A}}{|{v}_{B}|+\epsilon }+{\lambda }_{d,B}\cdot |{v}_{C}|+{E}_{L}(\div )+{E}_{R}(\div )}\right)\cdot \Phi ({R}^{*})$
-
-A injeção de Landauer é maximizada devido à complexidade do circuito de deslocamento de bits: ${E}_{L}(\div )=3\kappa \cdot {k}_{B}T\ln (2)$ (com $\kappa ={10}^{20}$, ver nota de unidades adiante). A assinatura geométrica acumula de forma multiplicativa: \\(\\omega\_C \= \\omega\_A \\cdot \\omega\_B^{-1} \\pmod{2^{64}}\\).
+Mesmo com ${v}_{B}=0$ (payload $\pm\infty$), o ground truth ${e}_{C}={e}_{A}/{e}_{B}$ permanece bem definido em `BigFloat` sempre que ${e}_{B}\neq 0$: o erro real vira $\infty$, o gatilho dispara e a mitigação recupera o melhor `Float64` de ${e}_{C}$ (testset *"divisão por magnitude decrescente e por zero"*). A assinatura geométrica acumula de forma multiplicativa: $\omega_C = \omega_A \cdot \omega_B^{-1} \pmod{2^{64}}$.
 
 ---
 
@@ -238,41 +242,44 @@ Use o código com cuidado.
 * **Na Subtração:** Ao subtrair 1.0000000 de 1.0000001, a resposta convencional retorna um resultado pequeno cujo erro absoluto real (`λ_damage = |payload − exact|`) reflete fielmente o arredondamento — o cancelamento é **capturado pela medição**, sem penalização artificial.
 * **Na Divisão:** Conforme dividimos sucessivamente por 0.01, o payload cresce exponencialmente e o orçamento `λ_adapt` herda a margem relativa dos operandos aplicada à magnitude do resultado, mantendo `R*` factível (`λ_adapt > u·|exact|`) mesmo com o número crescente.
 
-Para formalizar o mecanismo de feedback que atualiza o parâmetro de degradação (${\lambda }_{damage}$) diretamente no núcleo aritmético da linguagem, podemos modelar cada operação como uma transformação de estado em um sistema dinâmico discreto.
+Para formalizar o mecanismo de feedback que atualiza o erro (${\lambda }_{damage}$) diretamente no núcleo aritmético da linguagem, modelamos cada operação como uma transformação de estado em um sistema dinâmico discreto.
 
-Abaixo está a formalização matemática do feedback baseado na injeção do **resíduo de Landauer** (o limite termodinâmico de dissipação por perda de informação) e a implementação computacional estrita em **Julia** utilizando o paradigma de sobrecarga de operadores.
+Abaixo está a formalização matemática do **Caminho A** — medição de erro real contra ground truth — e a implementação computacional estrita em **Julia** utilizando o paradigma de sobrecarga de operadores.
 
-> **Nota de escopo (Caminho A):** a formalização a seguir descreve o **modelo original** com Landauer/$\Phi ({R}^{*})$/$E_{canc}$. A variante executada no repositório — **Caminho A** — descarta a métrica inventada e mede diretamente $\lambda_d = |v - \text{exact}|$ (ground truth `BigFloat` 256 bits), com $\lambda_a$ herdado por margem relativa e mitigação por recálculo `T(exact)`. As Seções "Extensão da Implementação em Julia" e "Implementação Funcional e Formal em Julia" abaixo já refletem o Caminho A; a fonte da verdade é `src/ResilientArithmetic.jl`.
+> **Nota histórica:** o modelo original desta peça usava uma métrica de degradação *inventada* — resíduo de Landauer $\kappa \cdot {k}_{B}T\ln 2$, amplificação $\Phi({R}^{*})$, termo de cancelamento ${E}_{canc}$ e contração $\psi (\omega )$. Essa métrica foi **descartada** por não ser mensurável (não existe "entropia" acessível em tempo de execução); o que segue é a formalização **executada** no repositório. Fonte da verdade: `src/ResilientArithmetic.jl`.
 
 ---
 
-📐 1\. Formalismo Matemático do Feedback
+📐 1\. Formalismo Matemático do Feedback (Caminho A)
 
-Sejam dois números resilientes $A$ e $B$ definidos pelas quádruplas:
+Sejam dois números resilientes $A$ e $B$ definidos pelas quintuplas:
 
-\\(A \= \\langle v\_A, \\omega\_A, \\lambda\_{d,A}, \\lambda\_{a,A} \\rangle\\) e \\(B \= \\langle v\_B, \\omega\_B, \\lambda\_{d,B}, \\lambda\_{a,B} \\rangle\\)
+\\(A \= \\langle v\_A, e\_A, \\omega\_A, \\lambda\_{d,A}, \\lambda\_{a,A} \\rangle\\) e \\(B \= \\langle v\_B, e\_B, \\omega\_B, \\lambda\_{d,B}, \\lambda\_{a,B} \\rangle\\)
 
-Onde $v$ é o valor (*payload*), $\omega$ é o resíduo de origem, ${\lambda }_{d}$ é o dano acumulado e ${\lambda }_{a}$ é a capacidade de adaptação. Ao realizar uma operação aritmética elementar $\star \in \{+,-,\times ,\div \}$, o novo estado do dano ${\lambda }_{d,C}$ do resultado $C=A\star B$ é regido por uma equação de acoplamento não-linear:
+Onde $v$ é o valor (*payload*), $e$ é o **ground truth** em alta precisão (`BigFloat`, 256 bits), $\omega$ é o resíduo de origem, ${\lambda }_{d}$ é o **erro absoluto real** e ${\lambda }_{a}$ é o orçamento de erro. Ao realizar uma operação aritmética elementar $\star \in \{+,-,\times ,\div \}$, o estado do resultado $C=A\star B$ é regido por três regras:
 
-${\lambda }_{d,C}=\left({{\lambda }_{d,A}+{\lambda }_{d,B}+{E}_{L}(\star )+{E}_{R}(\star )}\right)\cdot \Phi ({R}^{*})$
+1. **Ground truth exato (recomputação em alta precisão):**
+   ${e}_{C}={e}_{A}\star {e}_{B}$ — a operação é refeita em `BigFloat` (256 bits $\gg$ 53 bits do `Float64`), tornando ${e}_{C}$ o valor verdadeiro com erro desprezível.
 
-Onde:
+2. **Medição do dano — erro absoluto real:**
+   ${\lambda }_{d,C}=\vert{v}_{C}-{e}_{C}\vert$
+   onde ${v}_{C}={v}_{A}\star {v}_{B}$ é o resultado da ALU em precisão $T$. Não há contador de entropia: ${\lambda }_{d}$ é literalmente a distância até o valor verdadeiro. ${\lambda }_{d}=0$ significa resultado exato (${R}^{*}=\infty$).
 
-1. **${E}_{L}(\star )=\kappa \cdot {k}_{B}T\ln (2)\cdot \Delta {H}_{inf}$**: É o resíduo de Landauer (com $\kappa ={10}^{20}$, fator de normalização — ver nota de unidades abaixo). Representa a entropia gerada pela destruição de bits de informação lógica durante o truncamento ou descarte de estados na ALU.  
-2. **\\(\\mathcal{E}\_{R}(\\star) \= \\vert{}(v\_A \\star\_{real} v\_B) \- (v\_A \\star\_{computacional} v\_B)\\vert{}\\)**: É o erro numérico residual de máquina (truncamento de ponto flutuante).  
-3. **$\Phi ({R}^{*})$**: É a **função de feedback de sobrevivência**, definida de forma assintótica para penalizar o sistema conforme ele se aproxima do colapso (${R}^{*}\rightarrow 1$):
+3. **Herança do orçamento — margem relativa:**
+   ${\lambda }_{a,C}={r}_{C}\cdot \vert{e}_{C}\vert ,\qquad {r}_{C}=\min \left(\frac{{\lambda }_{a,A}}{\vert{e}_{A}\vert },\ \frac{{\lambda }_{a,B}}{\vert{e}_{B}\vert }\right)$
+   Um orçamento **absoluto** seria impossível de manter: o melhor `Float64` já tem erro $u\cdot \vert v\vert $ ($u={2}^{-53}\approx 1.1\times {10}^{-16}$, a meia-ulp), então para $\vert v\vert >{\lambda }_{a}/u$ o índice ${R}^{*}>1$ nunca seria alcançável. Pelo critério `min()`, a margem relativa $r={\lambda }_{a}/\vert e\vert $ **nunca degrada** ao longo de qualquer cadeia — invariante central da prova adiante.
 
-$\Phi ({R}^{*})=1+\exp \left({-\alpha \left({\frac{{\lambda }_{a,A}+{\lambda }_{a,B}}{{\lambda }_{d,A}+{\lambda }_{d,B}}-1}\right)}\right)=1+\exp \left({-\alpha ({R}_{prev}^{*}-1)}\right)$
+**Condição de gatilho e mitigação.** O índice é ${R}^{*}={\lambda }_{a,C}/{\lambda }_{d,C}$. Se ${R}^{*}\leq 1$ (orçamento estourado), `mitigar_colapso` recalcula a partir do ground truth:
 
-> **Nota de unidades (correção):** todas as grandezas $\lambda $, $E$ e $\Phi $ são **adimensionais** — $\lambda $ mede bits/nats de degradação versus unidades de redundância, não joules. A constante física ${k}_{B}T\ln (2)\approx 2.87\times {10}^{-21}$ J/bit entra multiplicada pelo fator de normalização $\kappa ={10}^{20}$ (unidades/J), de modo que ${E}_{L}=\kappa \cdot {k}_{B}T\ln (2)\cdot \Delta {H}_{inf}\approx 0.287\cdot \Delta {H}_{inf}$, sempre da ordem de $O(1)$. Os parâmetros $\alpha $ e $\gamma $ também são adimensionais: $\alpha $ controla ${\Phi }_{\max }=1+{e}^{\alpha }$ e $\gamma $ escala ${E}_{canc}$ para $O(1)$ em operandos típicos. Nenhum deles tem interpretação física direta — são **constantes de projeto calibráveis**, não medições.
+${v}_{C}\leftarrow T({e}_{C}),\qquad {\lambda }_{d,C}\leftarrow \vert{T({e}_{C})}-{e}_{C}\vert \leq u\cdot \vert{e}_{C}\vert$
 
-Se ${R}^{*}\leq 1$, o gatilho de resiliência nativa força uma contra-reação homeostática injetando o resíduo de origem $\omega$ para estabilizar o dano: ${\lambda }_{d,C}\leftarrow {\lambda }_{d,C}\cdot \psi (\omega )$.
+ou seja, o payload vira a **melhor aproximação possível** em precisão $T$ (arredondamento correto) e o dano cai para o arredondamento final. A aplicação é **monótona**: só aceita se o novo ${\lambda }_{d}$ for menor ou igual ao anterior — a mitigação nunca piora o estado. A contrapartida em silício é a contração $\psi (\omega )$ por shift (Seção de RTL), aproximação barata do mesmo gatilho.
 
 ---
 
 💻 2\. Implementação Funcional e Formal em Julia
 
-O script abaixo implementa a variante **Caminho A**: `λ_damage` é o **erro absoluto real** contra um ground truth em `BigFloat` (256 bits) — não um contador de entropia. A formalização com Landauer/Φ da Seção 1 permanece como modelo original de referência; a fonte da verdade executável é `src/ResilientArithmetic.jl` (14.949 asserções verdes).
+O script abaixo implementa a variante **Caminho A**: `λ_damage` é o **erro absoluto real** contra um ground truth em `BigFloat` (256 bits) — não um contador de entropia. A formalização (Seção 1) e a prova de invariância adiante estão no mesmo modelo. Fonte da verdade executável: `src/ResilientArithmetic.jl` (14.949 asserções verdes).
 
 julia  
 using ResilientArithmetic  \# pacote do repositório
@@ -409,104 +416,64 @@ Conforme as operações avançam, você notará no output que ${\lambda }_{damag
 
 No momento em que ${R}^{*}$ cruza o limiar crítico de $1.0$, o compilador intercepta o colapso numérico e invoca `mitigar_colapso`, que **recalcula o payload a partir do ground truth** (`v_best = T(exact)`): o resultado vira a melhor aproximação possível em precisão `T`, `λ_damage` cai do erro acumulado para o arredondamento final e o contrato `R* > 1` é restaurado — sem NaN, estouro ou corrupção silenciosa, e **nunca piora** (só aplica se o novo erro for menor).
 
-> **Nota de escopo:** a prova de convergência a seguir foi desenvolvida para o modelo original com a função de feedback $\Phi ({R}^{*})$ (Seção 1). No Caminho A, o análogo direto é: pós-mitigação $\lambda_d \leq u\cdot |\text{exact}|$ (menor erro possível em `T`) e a margem relativa $\lambda_a/|\text{exact}|$ é invariante, logo $R^{*}\geq r/u$ — sempre `> 1` quando $r > u$ (orçamento factível). A validação empírica está em `test/runtests.jl` (testset *"propriedade global"*, 2000 operações aleatórias).
+A validação empírica desta prova está em `test/runtests.jl` (testsets *"propriedade global: R\* nunca diverge"* — 2000 operações aleatórias com seed fixa — e *"ground truth bate com cálculo independente"*).
 
 Abaixo está o desenvolvimento rigoroso da prova dividido em suas etapas estruturais.
 
 ---
 
-📐 1\. Definição do Espaço Topológico e Operador de Transição
+📐 1\. Definição do Espaço de Estado e Operador de Transição
 
-Definimos o vetor de estado numérico resiliente em uma dada etapa de computação $n$ como o par ordenado ${x}_{n}=({\lambda }_{d,n},{\lambda }_{a,n})\in {R}_{++}^{2}$. O valor de resiliência é dado pelo mapeamento contínuo $R:{R}_{++}^{2}\rightarrow {R}_{+}$ definido por:
+Definimos o estado resiliente em uma etapa de computação $n$ como ${x}_{n}=({\lambda }_{d,n},{r}_{n})$, onde ${\lambda }_{d,n}=\vert{v}_{n}-{e}_{n}\vert $ é o erro absoluto real e ${r}_{n}={\lambda }_{a,n}/\vert{e}_{n}\vert $ é a **margem relativa** do orçamento. O índice de resiliência é:
 
-$R({x}_{n})=\frac{{\lambda }_{a,n}}{{\lambda }_{d,n}}={R}_{n}^{*}$
+$R^{*}({x}_{n})=\frac{{\lambda }_{a,n}}{{\lambda }_{d,n}}=\frac{{r}_{n}\vert{e}_{n}\vert }{{\lambda }_{d,n}}$
 
-Seja $T$ uma operação aritmética elementar. O operador de evolução temporal discreta do sistema, $f:{R}_{++}^{2}\rightarrow {R}_{++}^{2}$, mapeia o estado atual para o próximo estado ${x}_{n+1}=f({x}_{n})$ através das seguintes equações acopladas:
+Seja $\star $ uma operação aritmética elementar. O operador de evolução $f:{X}\rightarrow {X}$ mapeia ${x}_{n}$ para ${x}_{n+1}$ em duas fases:
 
-1. **Fase de Degradação Ativa (Sem Mitigação):**  
-   ${\lambda }_{d,n+1}^{-}=\left({{\lambda }_{d,n}+E}\right)\cdot \Phi ({R}_{n}^{*})$  
-   Onde $E={E}_{L}+{E}_{R}>0$ é a injeção estrita de erro e entropia, e $\Phi ({R}_{n}^{*})=1+\exp (-\alpha ({R}_{n}^{*}-1))$ com $\alpha >0$.  
-   ${\lambda }_{a,n+1}^{-}=\min ({\lambda }_{a,n},{\lambda }_{a,B})\leq {\lambda }_{a,n}$ — na implementação o buffer usa `min()` dos operandos ($\delta =0$: nunca cresce) e é limitado inferiormente por ${\lambda }_{a,\min }>0$, o menor $\lambda $a inicializado no programa  
-2. **Fase de Acoplamento Topológico (Mecanismo de Gatilho):**  
-   O estado final ${x}_{n+1}$ é determinado pelo operador condicional:  
-   \\(x\_{n+1}=\\begin{cases}(\\lambda \_{d,n+1}^{-},\\lambda \_{a,n+1}^{-})&\\text{se\\ }\\mathcal{R}(x\_{n+1}^{-})\>1\\\\ \\left(\\lambda \_{d,n+1}^{-}\\cdot \\psi (\\omega ),\\lambda \_{a,n+1}^{-}\\right)&\\text{se\\ }\\mathcal{R}(x\_{n+1}^{-})\\le 1\\end{cases}\\)  
-   Onde $\psi (\omega )\in (0,1)$ é o fator de contra-reação homeostática governado pelo resíduo de origem fixo $\omega$.
+1. **Fase de Medição (sem gatilho):**
+   ${\lambda }_{d,n+1}^{-}=\vert{v}_{C}-{e}_{C}\vert $ com ${v}_{C}={v}_{A}\star {v}_{B}$ e ${e}_{C}={e}_{A}\star {e}_{B}$ (recomputado em `BigFloat`);
+   ${r}_{n+1}^{-}=\min ({r}_{A},{r}_{B})$.
+   Pela construção do `min()`, a margem relativa é **monótona não-crescente** e limitada inferiormente por ${r}_{\min }=\min $ de todas as margens já inicializadas — todas positivas por construção, logo ${r}_{\min }>0$.
 
----
+2. **Fase de Gatilho (mecanismo de mitigação):**
+   ${x}_{n+1}=\begin{cases}\left({\lambda }_{d,n+1}^{-},{r}_{n+1}^{-}\right)& \text{se } {R}^{*}({x}_{n+1}^{-})>1\\ \left(\vert{T({e}_{C})}-{e}_{C}\vert ,\ {r}_{n+1}^{-}\right)& \text{se } {R}^{*}({x}_{n+1}^{-})\le 1\end{cases}$
 
-🧮 2\. Lema do Limitante Inferior de Sobrevivência
-
-**Lema 1:** *O operador de evolução $f$ mapeia qualquer estado inicial ${x}_{0}$ para um subespaço topologicamente confinado, impedindo que o valor de ${R}^{*}$ decresça indefinidamente.*
-
-**Prova:**
-
-Suponha, por absurdo, que exista uma sequência de operações aritméticas tal que:
-
-$\lim\limits_{{n} \rightarrow {\infty }}{R}_{n}^{*}=0$
-
-Dado que ${R}_{n}^{*}=\frac{{\lambda }_{a,n}}{{\lambda }_{d,n}}$ e os buffers adaptativos ${\lambda }_{a,n}$ são limitados inferiormente por uma reserva estável ${\lambda }_{a,\min }>0$ (invariante por construção: ${\lambda }_{a,n}$ é o `min()` de todos os operandos já processados, todos inicializados com ${\lambda }_{a}>0$), para que ${R}_{n}^{*}\rightarrow 0$ é necessário que ${\lambda }_{d,n}\rightarrow \infty$.
-
-Avaliemos o comportamento da função de feedback $\Phi ({R}_{n}^{*})$ quando ${R}_{n}^{*}\rightarrow 0$:
-
-$\lim\limits_{{{R}_{n}^{*}} \rightarrow {0}}\Phi ({R}_{n}^{*})=1+\exp (-\alpha (0-1))=1+{e}^{\alpha }>2(pois\alpha \ >0)$
-
-Portanto, à medida que ${R}_{n}^{*}$ diminui e se aproxima de 1, a taxa de amplificação do dano $\Phi ({R}_{n}^{*})$ cresce estritamente. Na iteração onde ${R}_{n}^{*}$ cruza o limiar crítico (${R}_{n}^{*}\leq 1$), o sistema ativa o ramo de mitigação topológica por design. O novo dano imediato torna-se:
-
-${\lambda }_{d,n+1}={\lambda }_{d,n+1}^{-}\cdot \psi (\omega )$
-
-Como o valor de $\omega $ é produzido pela evolução XOR/modular do resíduo — **não é livremente escolhível** em tempo de execução —, a implementação limita o fator por construção (clamp em `mitigar_colapso`):
-
-$\psi (\omega )\leftarrow \min \left(\frac{1}{1+\ln (1+\omega )},\ \frac{1}{2(1+{e}^{\alpha })}\right)$
-
-donde a condição de estabilidade local de Liapunov vale para **qualquer** $\omega $ admissível, sem depender de escolha:
-
-$\psi (\omega )\cdot {\Phi }_{\max }=\psi (\omega )\cdot (1+{e}^{\alpha })\leq \tfrac{1}{2}<1$
-
-Substituindo na equação de evolução do dano quando ${R}^{*}\rightarrow {1}^{-}$ (sob a hipótese $E\leq {E}_{\max }$ limitada por operação, com $\epsilon $ = piso térmico normalizado, $\epsilon \ll {\lambda }_{a,\min }$):
-
-${\lambda }_{d,n+1}=\left({{\lambda }_{d,n}+E}\right)\cdot \Phi ({R}_{n}^{*})\cdot \psi (\omega )+\epsilon \leq \tfrac{1}{2}\left({\lambda }_{d,n}+{E}_{\max }\right)+\epsilon $
-
-Isso implica que, no limite do colapso, o operador força uma contração estrita (fator ≤ ½) no crescimento do dano: a recorrência mitigada tem ponto fixo limitante ${\lambda }_{d}^{*}\leq {E}_{\max }+2\epsilon $, reduzindo a entropia acumulada e impedindo geometricamente a divergência de ${\lambda }_{d}$ para o infinito. \\(\\blacksquare \\)
+> **Hipóteses.** **(H1 — factibilidade):** todo operando é inicializado com margem relativa ${r}_{0}>u$ (${r}_{\min }>u$), isto é, o orçamento pede menos erro do que a própria precisão da máquina. **(H2 — domínio):** resultados com overflow IEEE 754 (não finitos *inconsistentes*) estão fora do contrato — a suíte os filtra; `Inf`/`NaN` *consistentes* (payload e ground truth iguais) têm erro $0$ e ${R}^{*}=\infty$.
 
 ---
 
-🌐 3\. Prova da Existência do Subespaço Invariante Compacto
+🧮 2\. Lema de Factibilidade e Restauração do Contrato
 
-Para formalizar a convergência topológica, provaremos que existe um subconjunto compacto $K\subset {R}_{++}^{2}$ que atua como um **atrator global estável** para a dinâmica de ${R}^{*}$.
+**Lema 1:** *Sob (H1) e (H2), sempre que ${R}^{*}({x}^{-})\leq 1$, a mitigação é aplicada (a guarda de monotonicidade é satisfeita) e o estado resultante satisfaz ${R}^{*}(x)\geq {r}_{\min }/u>1$.*
 
-Espaço de Estados da Resiliência R\*  
-┌────────────────────────────────────────────────────────┐  
-│  Zona de Estabilidade Fluida (R\* \>\> 1\)                 │  
-│  x\_n move-se sob injeção de erro E                     │  
-│  └───────────────\>                                     │  
-│                                                        │  
-│         Limiar Crítico Dinâmico                        │  
-│ \- \- \- \- \- \- \- \- ( R\* \= 1.0 ) \- \- \- \- \- \- \- \- \- \- \- \- \- │  
-│                                                        │  
-│  ┌──────────────────────────────────────────────────┐  │  
-│  │ Zona de Mitigação Nativa (R\* \<= 1\)               │  │  
-│  │ f(x) contrai via Ψ(ω)                             │  │  
-│  │   └───────────\> \[ Retorno ao Atrator K \]         │  │  
-│  └──────────────────────────────────────────────────┘  │  
-└────────────────────────────────────────────────────────┘
+**Prova.** ${R}^{*}({x}^{-})\leq 1$ implica ${\lambda }_{d}^{-}\geq {\lambda }_{a}={r}^{-}\vert{e}_{C}\vert $. O recálculo produz ${\lambda }_{d}^{new}=\vert{T({e}_{C})}-{e}_{C}\vert \leq u\vert{e}_{C}\vert $ (arredondamento correto de $T$ para o representante mais próximo). Como ${r}^{-}\geq {r}_{\min }>u$:
 
-1. **Construção do Compacto $K$:**  
-   Definimos o limitante inferior absoluto para o índice de resiliência como:  
-   ${R}_{min}^{*}=\psi (\omega )\cdot {R}_{prev}^{*}>0$  
-   Desse modo, construímos o fecho topológico compacto \\(K \= \\{ x \\in \\mathbb{R}^2\_{++} \\mid R^\*\_{min} \\le \\mathcal{R}(x) \\le R^\*\_{max} \\}\\).  
-2. **Invariância sob o Operador $f$:**  
-   * Se ${x}_{n}\in K$ e $R({x}_{n})>1$, o sistema permanece em $K$ ou se aproxima da fronteira inferior devido a $E$ — o limite superior de $K$ também é finito: como $\lambda $a nunca cresce (`min()`) e $\lambda $d é saturado em ${\lambda }_{d,\max }$ (10 bits no hardware), ${R}_{\max }^{*}={\lambda }_{a,0}/{\lambda }_{d,\min }<\infty $.  
-   * Se ${x}_{n}$ atinge a fronteira inferior tal que $R(f({x}_{n}{)}^{-})\leq 1$, a aplicação do homeomorfismo de contração $\psi (\omega )$ projeta o novo estado de volta para o interior do conjunto compacto $K$.
+${\lambda }_{d}^{new}\leq u\vert{e}_{C}\vert < {r}^{-}\vert{e}_{C}\vert \leq {\lambda }_{d}^{-}$
 
-Consequentemente, pelo **Teorema do Ponto Fixo de Banach** aplicado ao espaço métrico completo derivado da topologia induzida em $K$, as órbitas da computação numérica são confinadas em uma região de estabilidade assintótica.
+ou seja, o novo dano é **estritamente menor** que o antigo: a guarda `ld_new <= λ_damage` do `mitigar_colapso` é satisfeita e a mitigação repara de fato (nunca devolve o estado sem corrigir). Logo:
 
-⊦ Conclusão da Prova
+${R}^{*}(x)=\frac{{r}^{-}\vert{e}_{C}\vert }{{\lambda }_{d}^{new}}\geq \frac{{r}^{-}\vert{e}_{C}\vert }{u\vert{e}_{C}\vert }=\frac{{r}^{-}}{u}\geq \frac{{r}_{\min }}{u}>1 \qquad \blacksquare$
 
-Fica demonstrado matematicamente que a imagem do mapeamento da resiliência sob este modelo satisfaz:
+---
 
-$R({x}_{n})\geq {R}_{min}^{*}>0,\forall n\in N$
+🌐 3\. Teorema: o Contrato ${R}^{*}>1$ é Invariante
 
-Portanto, o valor de ${R}^{*}$ **nunca diverge para zero**, garantindo estabilidade topológica e imunidade a falhas catastróficas por design. O dano também permanece limitado: na fase de crescimento o gatilho dispara assim que ${\lambda }_{d}\geq {\lambda }_{a}$, confinando o pico em $({\lambda }_{a}+{E}_{\max }){\Phi }_{\max }$, e na fase mitigada a contração ≤ ½ devolve ${\lambda }_{d}\leq {E}_{\max }+2\epsilon $ — daí a compacidade de $K$.
+**Teorema 1.** *Sob (H1) e (H2), toda saída de operador satisfaz ${R}^{*}>1$. Portanto ${R}^{*}$ nunca diverge para zero e o erro relativo permanece confinado pela margem inicial.*
+
+**Prova.** Seja ${x}_{n+1}=f({x}_{n})$.
+
+* **Caso 1 — ${R}^{*}({x}^{-})>1$:** o gatilho não dispara; a saída satisfaz ${R}^{*}>1$ por definição.
+* **Caso 2 — ${R}^{*}({x}^{-})\leq 1$:** pelo Lema 1, a mitigação dispara e ${R}^{*}({x}_{n+1})\geq {r}_{\min }/u>1$.
+
+Em ambos os casos ${R}^{*}({x}_{n+1})>1$. Por indução sobre $n$, ${R}^{*}({x}_{n})>1\ \forall n$, e portanto:
+
+$\liminf_{n\to\infty} {R}^{*}_{n}\geq 1>0$
+
+Além disso, de ${R}^{*}>1$ segue ${\lambda }_{d}<{\lambda }_{a}={r}_{n}\vert{e}_{n}\vert $, isto é, o **erro absoluto real é sempre menor que a margem relativa corrente vezes a magnitude** — o erro relativo ${\lambda }_{d}/\vert{e}_{n}\vert $ é confinado em $[0,{r}_{n})$ com ${r}_{n}\le {r}_{0}$ (a margem só decresce). $\blacksquare$
+
+**Corolário (leitura operacional).** O sistema não precisa de amplificação artificial ($\Phi $) nem de termo de cancelamento (${E}_{canc}$): a medição direta contra o ground truth torna o gatilho **exato** — ele dispara precisamente quando o erro real estoura o orçamento —, e a recuperação é a melhor aproximação possível em precisão $T$. O modelo original com $\Phi $ e $\psi (\omega )$ é recuperado como caso degenerado quando se ignora $e$ e se substitui a medição por contadores; o Caminho A é a instância *mensurável* dessa ideia.
+
+**Compacidade em silício.** No RTL os registradores de dano e orçamento são saturados em 10 bits ($0\ldots 1023$), tornando a imagem do operador trivialmente limitada — o análogo discreto do compacto $K$ do modelo original. A contração $\psi (\omega )$ por shift é a aproximação barata do recálculo em hardware, onde não há `BigFloat` disponível (ver Seção de RTL).
 
 Para mapear o modelo de resiliência ${R}^{*}=\frac{{\lambda }_{adapt}}{{\lambda }_{damage}}$ diretamente em nível de silício (nível de transferência de registradores \- RTL), precisamos projetar uma Unidade de Co-processamento de Resiliência (RPU) integrada à Unidade Lógica e Aritmética (ALU) tradicional do pipeline do processador.
 
@@ -538,8 +505,8 @@ Esta simplificação elimina a necessidade de um divisor na camada de silício p
            └───────────┬────────────┘      └───────────┬────────────┘  
                        │                               │  
                        │     ┌───────────────────┐     │  
-                       ├────\>│  Somador de Erro  │     │  
-                       │     │  Entrópico (ALU)  │\<────┤  
+                       ├────\>│  Somador de Dano  │     │  
+                       │     │      (ALU)       │\<────┤  
                        │     └─────────┬─────────┘     │  
                        │               │               │  
                        │               ▼               │  
@@ -574,7 +541,7 @@ module resilient\_r\_star\_block (
     input wire \[9:0\] lambda\_adapt,   // λ\_adapt — campo ADAPT\_REG \[63:54\] (10 bits)  
     input wire \[9:0\] lambda\_damage,  // λ\_damage — campo DAMAGE\_REG \[53:44\] (10 bits)  
     input wire \[9:0\] alu\_error\_in,   // Injeção de erro gerada pela ALU (E\_R)  
-    input wire \[9:0\] landauer\_entropy,// Resíduo de Landauer normalizado (E\_L)  
+    input wire \[9:0\] landauer\_entropy,// Injeção de degradação (nome mantido por compatibilidade com o testbench)  
     input wire \[11:0\] origin\_track,  // ω — campo ORIGIN\_REG \[43:32\] (12 bits)  
       
     output reg \[9:0\] next\_damage,    // Registrador do próximo estado do dano  
@@ -586,8 +553,8 @@ module resilient\_r\_star\_block (
     wire \[9:0\]  damage\_saturated;    // Dano saturado em 10 bits (evita wrap do acumulador)  
     wire is\_critical;
 
-    // 1\. Camada Combinacional: Somador de Entropia e Dano  
-    // Executa a equação: λ\_damage\_next \= λ\_damage \+ E\_R \+ E\_L  
+    // 1\. Camada Combinacional: Somador de Dano  
+    // Executa a equação: λ\_damage\_next \= λ\_damage \+ E\_R \+ injeção  
     assign internal\_damage\_sum \= \{2'b0, lambda\_damage\} \+ \{2'b0, alu\_error\_in\} \+ \{2'b0, landauer\_entropy\};
 
     // Saturação: sem ela, um estouro de 10 bits faria o comparador errar o gatilho  
@@ -609,7 +576,8 @@ module resilient\_r\_star\_block (
                 // Mitigação homeostática ψ(ω): o resíduo de origem (ORIGIN\_REG)  
                 // modula a profundidade do shift → ψ ∈ {1/4, 1/8, 1/16, 1/32}  
                 // Nota: o RTL é aditivo (sem Φ), logo ψ \< 1 já garante contração;  
-                // em software, com Φ ≤ 1\+e^α, usa\-se o clamp ψ\_max (ver mitigar\_colapso)  
+                // em software, a mitigação RECALCULA o payload via T(exact)  
+                // (ver mitigar\_colapso em src/ResilientArithmetic.jl)  
                 next\_damage           \<= damage\_saturated \>\> (2 \+ origin\_track\[1:0\]);   
             end else begin  
                 tipping\_point\_trigger \<= 1'b0;  
@@ -687,7 +655,7 @@ module resilient\_r\_star\_tb;
         lambda\_adapt \= 10'h0100;    // Capacidade adaptativa fixa em 256 unidades  
         lambda\_damage \= 10'h0010;   // Dano inicial baixo (16 unidades)  
         alu\_error\_in \= 10'h0000;  
-        landauer\_entropy \= 10'h0002;// Dissipação térmica constante por ciclo  
+        landauer\_entropy \= 10'h0002;// Injeção de dano constante por ciclo  
         origin\_track \= 12'hABC;     // ω: bits \[1:0\] \= 00 ⇒ shift 2 (coerente com a waveform)
 
         // Aguarda 20ns para estabilização em estado de Reset  
@@ -708,7 +676,7 @@ module resilient\_r\_star\_tb;
         // \--- CENÁRIO 2: Estresse de Processamento (Aproximação do Tipping Point) \---  
         // Força uma injeção massiva de erro (simulando cancelamento catastrófico ou ruído térmico)  
         \#10;  
-        \$display("\[SIMULAÇÃO\] Injetando estresse entrópico na ALU...");  
+        \$display("\[SIMULAÇÃO\] Injetando estresse de dano na ALU...");  
         alu\_error\_in \= 10'h00A0;    // Erro abrupto (160 unidades)  
         lambda\_damage \= next\_damage;
 

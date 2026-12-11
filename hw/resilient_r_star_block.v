@@ -17,7 +17,8 @@ module resilient_r_star_block (
     input  wire [9:0]  lambda_adapt,      // λ_adapt  — ADAPT_REG  [63:54]
     input  wire [9:0]  lambda_damage,     // λ_damage — DAMAGE_REG [53:44]
     input  wire [9:0]  alu_error_in,      // E_R: erro da ALU (arredondamento)
-    input  wire [9:0]  landauer_entropy,  // E_L: resíduo de Landauer normalizado
+    input  wire [9:0]  landauer_entropy,  // injeção de degradação (nome mantido por
+                                          // compatibilidade com o testbench)
     input  wire [11:0] origin_track,      // ω — ORIGIN_REG [43:32]
     output reg  [9:0]  next_damage,       // próximo estado do dano
     output reg         tipping_point_trigger // 1 = R* ≤ 1 (interrupção)
@@ -28,7 +29,7 @@ module resilient_r_star_block (
     wire [9:0]  damage_saturated;
     wire        is_critical;
 
-    // ── Camada combinacional: somador entrópico (λ_damage + E_R + E_L) ──────
+    // ── Camada combinacional: somador de dano (λ_damage + E_R + injeção) ────
     assign internal_damage_sum = {2'b0, lambda_damage}
                                + {2'b0, alu_error_in}
                                + {2'b0, landauer_entropy};
@@ -51,8 +52,8 @@ module resilient_r_star_block (
                 // Mitigação homeostática ψ(ω): o resíduo modula o shift
                 // ω[1:0] ∈ {0,1,2,3} → ψ ∈ {1/4, 1/8, 1/16, 1/32}
                 // Nota: o RTL é aditivo (sem Φ), então ψ < 1 já garante
-                // contração; em software, com Φ ≤ 1+e^α, usa-se ψ_max
-                // (ver mitigar_colapso em src/ResilientArithmetic.jl)
+                // contração; em software, a mitigação RECALCULA o payload
+                // via T(exact) (ver mitigar_colapso em src/ResilientArithmetic.jl)
                 next_damage <= damage_saturated >> (2 + origin_track[1:0]);
             end else begin
                 tipping_point_trigger <= 1'b0;

@@ -49,7 +49,7 @@ module resilient_r_star_tb;
         lambda_adapt     = 10'h100;   // 256: margem fixa
         lambda_damage    = 10'h010;   // 16:  dano inicial baixo
         alu_error_in     = 10'h000;
-        landauer_entropy = 10'h002;   // dissipação normalizada por ciclo
+        landauer_entropy = 10'h002;   // injeção de dano por ciclo
         origin_track     = 12'hABC;   // ω[1:0] = 00 → shift 2 (ψ = 1/4)
 
         #20;
@@ -65,9 +65,9 @@ module resilient_r_star_tb;
         alu_error_in  = 10'h008;
         lambda_damage = next_damage;
 
-        // ── CENÁRIO 2: estresse entrópico (aproximação do tipping point) ───
+        // ── CENÁRIO 2: estresse de dano (aproximação do tipping point) ───
         #10;
-        $display("[SIM] Injetando estresse entropico na ALU...");
+        $display("[SIM] Injetando estresse de dano na ALU...");
         alu_error_in  = 10'h0A0;      // erro abrupto (160 unidades)
         lambda_damage = next_damage;
 
