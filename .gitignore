@@ -1,0 +1,16 @@
+# Julia
+Manifest.toml
+*.jl.cov
+*.jl.*.cov
+*.jl.mem
+
+# Verilog / simulação
+*.out
+*.vcd
+*.lxt
+*.lxt2
+*.fst
+
+# Sistema
+Thumbs.db
+.DS_Store
