@@ -1,172 +1,209 @@
 # ═══════════════════════════════════════════════════════════════════════════
-#  ResilientArithmetic — camada numérica resiliente (R* = λ_adapt / λ_damage)
-#  Implementação testável do modelo descrito em "Linguagem segura.md".
+#  ResilientArithmetic — Aritmética resiliente com LIMITE DE ERRO REAL
 #
-#  Contrato (verificado em test/runtests.jl):
-#    · após CADA operação:  isfinite(payload), λ_damage > 0, r_star(C) > 1
-#    · λ_adapt nunca cresce (mínimo entre operandos)
+#  Diferença fundamental sobre a versão anterior:
+#    ANTES: λ_damage era um contador inventado (entropia "fictícia")
+#    AGORA: λ_damage = |payload - exact| — ERRO ABSOLUTO REAL medido
+#           contra ground truth em BigFloat (256 bits)
+#
+#  Mitigação: quando R* ≤ 1 (orçamento estourado), o payload é
+#  RECALCULADO a partir do ground truth — obtendo a melhor aproximação
+#  possível em precisão T. λ_damage cai do erro acumulado para o
+#  arredondamento final (redução real e mensurável).
+#
+#  Orçamento λ_adapt: herança RELATIVA (margem min dos operandos aplicada
+#  à magnitude do resultado) — um orçamento absoluto seria factível apenas
+#  para |x| < λ_adapt/u, impossível em cadeias que crescem.
 # ═══════════════════════════════════════════════════════════════════════════
 module ResilientArithmetic
 
-export ResilientNum, r_star, funcao_feedback, mitigar_colapso,
-       LANDAUER_ENERGY, K_NORM, α, γ
+export ResilientNum, r_star, mitigar_colapso
 
-# ── Constantes normalizadas (Nota de Unidades do documento) ─────────────────
-# λ_damage / λ_adapt são ADIMENSIONAIS: κ converte joules → unidades do
-# compilador, deixando E_L = O(1). α e γ são parâmetros de projeto.
-const k_B           = 1.380649e-23        # J/K
-const T             = 298.15              # K (25 °C)
-const LANDAUER_ENERGY = k_B * T * log(2)  # ≈ 2.87e-21 J por bit destruído
-const K_NORM        = 1e20                # κ: 1 J ≈ 1e20 unidades entópicas
-const α             = 2.5                 # Φ_max = 1 + e^α ≈ 13.18
-const γ             = 0.5                 # escala adimensional de E_canc
-const MERC_EPS      = 1e-15               # regularização de singularidades
-const MITIG_MAX_IT  = 10_000              # teto de segurança do loop de mitigação
+"""
+Precisão do ground truth BigFloat. 256 bits é >> 53 bits do Float64,
+garantindo que |payload - exact| mede o erro Float64 com margem desprezível.
+"""
+const BIG_PRECISION = 256
 
-# ── Tipo resiliente ─────────────────────────────────────────────────────────
 """
     ResilientNum{T<:AbstractFloat}
 
-Quádrupla ⟨payload, origin_track(ω), λ_damage, λ_adapt⟩.
-`λ_damage` acumula entropia/degradação; `λ_adapt` é a margem de redundância.
+Número resiliente com limite de erro **real**.
+
+| Campo | Tipo | Significado |
+|-------|------|-------------|
+| `payload` | `T` | melhor aproximação em precisão T |
+| `exact` | `BigFloat` | valor em alta precisão (ground truth) |
+| `origin_track` | `UInt64` | resíduo de origem ω |
+| `λ_damage` | `Float64` | **erro absoluto real**: `|payload - exact|` |
+| `λ_adapt` | `Float64` | orçamento de erro — herda a **margem relativa** min dos operandos aplicada à magnitude do resultado |
+
+`R* = λ_adapt / λ_damage` — estável sse `R* > 1`.
+Pós-mitigação, `λ_damage ≤ u·|exact|` (melhor Float64 possível) e a margem
+relativa `r = λ_adapt/|exact|` é invariante, logo `R* ≥ r/u` — factível
+sempre que `r > u` (orçamento pede menos que a precisão da máquina).
 """
 struct ResilientNum{T<:AbstractFloat} <: Number
-    payload::T            # valor numérico útil (IEEE 754)
-    origin_track::UInt64  # resíduo de origem ω
-    λ_damage::Float64     # acumulador de degradação (> 0 sempre)
-    λ_adapt::Float64      # capacidade adaptativa (nunca cresce)
+    payload::T
+    exact::BigFloat
+    origin_track::UInt64
+    λ_damage::Float64
+    λ_adapt::Float64
 end
 
 """
     r_star(n) -> Float64
 
-Índice de resiliência `R* = λ_adapt / λ_damage`. Estável sse `R* > 1`.
+Índice de resiliência `R* = λ_adapt / λ_damage`.
+`R* > 1`: erro dentro do orçamento. `R* ≤ 1`: orçamento estourado.
+`λ_damage == 0` → `R* = Inf` (entrada exata ou resultado exato).
 """
 r_star(n::ResilientNum) = n.λ_adapt / n.λ_damage
 
-"""
-    funcao_feedback(λ_a_sum, λ_d_sum) -> Float64
-
-Multiplicador não-linear Φ(R*) = 1 + exp(-α(R*_prev - 1)).
-Amplifica o dano conforme o sistema perde estabilidade (Φ ∈ (1, 1+e^α]).
-"""
-function funcao_feedback(λ_a_sum::Real, λ_d_sum::Real)
-    λ_d_sum > 0 || throw(DomainError(λ_d_sum, "λ_damage somado deve ser positivo"))
-    R_prev = λ_a_sum / λ_d_sum
-    return 1.0 + exp(-α * (R_prev - 1.0))
-end
-
-# ── Mitigação homeostática (gatilho R* ≤ 1) ─────────────────────────────────
-"""
-    mitigar_colapso(v, omega, ld, la; max_iter) -> ResilientNum
-
-Contração iterativa de `ld` até restaurar `R* > 1`:
-
-    ψ = min( 1/(1+ln(1+ω%1000)),  ψ_max ),   ψ_max = 1/(2(1+e^α))
-
-O **clamp ψ_max** faz valer a condição de Lyapunov `ψ·Φ_max ≤ 1/2 < 1` para
-QUALQUER ω (o resíduo vem do XOR/modular e não é escolhível). O piso térmico
-ε = κ·k_BTln2·1e-2 ≈ 0.0029 evita `λ_d = 0` e é ≪ λ_a,min ≥ 1, não anulando
-a contração (ponto fixo ε/(1-ψ) ≈ 0.0076).
-"""
-function mitigar_colapso(v::T, omega::UInt64, ld::Float64, la::Float64;
-                         max_iter::Int = MITIG_MAX_IT) where {T<:AbstractFloat}
-    ld > 0 || throw(DomainError(ld, "λ_damage deve ser positivo"))
-    ψ_max = 0.5 / (1.0 + exp(α))                          # limite de Lyapunov
-    ω_term = 1.0 / (1.0 + log(1.0 + float(omega % 1000))) # ψ natural do resíduo
-    ψ = min(ω_term, ψ_max)
-    ε = LANDAUER_ENERGY * K_NORM * 1e-2                   # piso térmico ≈ 0.0029
-
-    ld_c = ld
-    for _ in 1:max_iter
-        (la > 0 && la / ld_c > 1.0) && break   # R* > 1: de volta ao atrator K
-        ld_c = ld_c * ψ + ε
+# ── Construtor conveniente: entrada exata (λ_damage = 0) ────────────────────
+function ResilientNum{T}(v::Real, ω::Integer, la::Real) where {T<:AbstractFloat}
+    tv = T(v)
+    ex = setprecision(BigFloat, BIG_PRECISION) do
+        big(tv)
     end
-    return ResilientNum{T}(v, omega, ld_c, la)
+    return ResilientNum{T}(tv, ex, UInt64(ω), 0.0, Float64(la))
 end
 
-# ── Avaliação pós-operção: mitiga se R* ≤ 1 ─────────────────────────────────
+# ── Orçamento de erro (herança RELATIVA) ────────────────────────────────────
+# Correção de viabilidade: um orçamento ABSOLUTO λ_adapt é impossível de
+# manter para valores grandes — o melhor Float64 já tem erro u·|x|
+# (u = 2⁻⁵³ ≈ 1.1e-16); se |x| > λ_adapt/u, R* > 1 nunca seria alcançável.
+# O orçamento herda a MARGEM RELATIVA do operando mais apertada e aplica-a
+# à magnitude do resultado (como rtol em análise numérica):
+#
+#   λ_adapt,C = min(λ_adapt,A/|exact_A|, λ_adapt,B/|exact_B|) · |exact_C|
+#
+# Invariante: a margem relativa r = λ_adapt/|exact| nunca degrada (min()),
+# então pós-mitigação R* ≥ r/u ≫ 1 sempre que r > u (orçamento factível).
+const BUDGET_FLOOR = floatmin(Float64)   # ~2.2e-308: piso anti-divisão-por-zero
+
+@inline _rel_margin(la::Float64, ex::BigFloat) = la / max(abs(ex), BUDGET_FLOOR)
+
+function _inherit_budget(laA::Float64, exA::BigFloat,
+                         laB::Float64, exB::BigFloat, exC::BigFloat)
+    r = min(_rel_margin(laA, exA), _rel_margin(laB, exB))
+    mag = abs(exC)
+    # Clamp: r limitado para que r·mag caiba em Float64 (evita overflow
+    # quando operandos são minúsculos e resultado é enorme)
+    lim = floatmax(Float64) / max(mag, BUDGET_FLOOR)
+    r = isfinite(r) ? min(r, lim) : lim
+    la_c = r * mag
+    # Piso BUDGET_FLOOR evita la = 0 (envenenaria operações futuras);
+    # fallback max() cobre mag = 0/Inf (la sempre positivo e finito).
+    return (isfinite(la_c) && la_c > 0) ? max(la_c, BUDGET_FLOOR) : max(laA, laB)
+end
+
+# ── Erro real ───────────────────────────────────────────────────────────────
+@inline function _real_error(v::T, exact::BigFloat) where {T<:AbstractFloat}
+    # Inf consistente (mesmo sinal): resultado correto, sem erro
+    if isinf(v) && isinf(exact) && sign(v) == sign(exact)
+        return 0.0
+    end
+    # NaN consistente: resultado indefinido mas consistente
+    if isnan(v) && isnan(exact)
+        return 0.0
+    end
+    (isfinite(v) && isfinite(exact)) || return Inf
+    return Float64(abs(big(v) - exact))
+end
+
+# ── Mitigação: recálculo a partir do ground truth ──────────────────────────
+"""
+    mitigar_colapso(C::ResilientNum) -> ResilientNum
+
+Recalcula o payload a partir do ground truth `exact`:
+
+1. `v_best = T(exact)` — a **melhor aproximação possível** em precisão T
+2. `λ_damage = |v_best - exact|` — apenas o arredondamento final
+
+Resultados:
+- **payload melhora** (fica mais próximo do valor verdadeiro)
+- **λ_damage cai** do erro acumulado para o arredondamento final
+- **R* é restaurado** (T(exact) é ótimo ⇒ λ_damage novo ≤ antigo)
+
+Nunca piora: se `T(exact)` não reduzir o erro, retorna `C` inalterado.
+"""
+function mitigar_colapso(C::ResilientNum{T}) where {T<:AbstractFloat}
+    isfinite(C.exact) || return C          # Inf/NaN: não dá para melhorar
+    v_best = T(C.exact)                    # melhor aproximação em T
+    ld_new = _real_error(v_best, C.exact)
+    ld_new <= C.λ_damage || return C       # só aplica se melhorar
+    return ResilientNum{T}(v_best, C.exact, C.origin_track, ld_new, C.λ_adapt)
+end
+
 @inline function _finish(C::ResilientNum{T}) where {T<:AbstractFloat}
-    return r_star(C) <= 1.0 ? mitigar_colapso(C.payload, C.origin_track,
-                                              C.λ_damage, C.λ_adapt) : C
+    return r_star(C) <= 1.0 ? mitigar_colapso(C) : C
 end
-
-@inline _er(a, b, c) = Float64(abs(big(a) + big(b) - big(c)))  # E_R genérico
 
 # ── Operadores aritméticos ──────────────────────────────────────────────────
 import Base: +, -, *, /
 
 """
-Soma: E_L ≈ 0.287 (κ·k_BTln2), ω evolui por XOR.
+Soma: `λ_damage = |(a+b)_float - (a+b)_exact|` — erro absoluto real.
+ω evolui por XOR.
 """
 function +(A::ResilientNum{T}, B::ResilientNum{T}) where {T<:AbstractFloat}
-    v_c    = A.payload + B.payload
-    E_R    = _er(A.payload, B.payload, v_c)
-    E_L    = LANDAUER_ENERGY * K_NORM
-    Φ      = funcao_feedback(A.λ_adapt + B.λ_adapt, A.λ_damage + B.λ_damage)
-    ld_c   = (A.λ_damage + B.λ_damage + E_R + E_L) * Φ
-    la_c   = min(A.λ_adapt, B.λ_adapt)
-    omega_c = A.origin_track ⊻ B.origin_track
-    return _finish(ResilientNum{T}(v_c, omega_c, ld_c, la_c))
+    v_c = A.payload + B.payload
+    exact_c = setprecision(BigFloat, BIG_PRECISION) do
+        A.exact + B.exact
+    end
+    ld_c = _real_error(v_c, exact_c)
+    ω_c = A.origin_track ⊻ B.origin_track
+    la_c = _inherit_budget(A.λ_adapt, A.exact, B.λ_adapt, B.exact, exact_c)
+    return _finish(ResilientNum{T}(v_c, exact_c, ω_c, ld_c, la_c))
 end
 
 """
-Subtração: penalização por cancelamento catastrófico
-
-    E_canc = γ · |v_A + v_B| / (|v_A - v_B| + ε)
-
-que cresce assintoticamente quando v_A ≈ v_B (destruição dos bits
-significativos). ω evolui por trança: `ω_A XOR ¬ω_B`.
+Subtração: captura natural do cancelamento catastrófico — o erro absoluto
+do resultado pequeno reflete o arredondamento real. ω: trança `ω_A ⊻ ¬ω_B`.
 """
 function -(A::ResilientNum{T}, B::ResilientNum{T}) where {T<:AbstractFloat}
-    v_c     = A.payload - B.payload
-    E_R     = _er(A.payload, -B.payload, v_c)
-    E_canc  = γ * abs(A.payload + B.payload) / (abs(v_c) + MERC_EPS)
-    E_L     = LANDAUER_ENERGY * K_NORM
-    Φ       = funcao_feedback(A.λ_adapt + B.λ_adapt, A.λ_damage + B.λ_damage)
-    ld_c    = (A.λ_damage + B.λ_damage + E_R + E_canc + E_L) * Φ
-    la_c    = min(A.λ_adapt, B.λ_adapt)
-    omega_c = A.origin_track ⊻ ~B.origin_track
-    return _finish(ResilientNum{T}(v_c, omega_c, ld_c, la_c))
+    v_c = A.payload - B.payload
+    exact_c = setprecision(BigFloat, BIG_PRECISION) do
+        A.exact - B.exact
+    end
+    ld_c = _real_error(v_c, exact_c)
+    ω_c = A.origin_track ⊻ ~B.origin_track
+    la_c = _inherit_budget(A.λ_adapt, A.exact, B.λ_adapt, B.exact, exact_c)
+    return _finish(ResilientNum{T}(v_c, exact_c, ω_c, ld_c, la_c))
 end
 
 """
-Multiplicação: destrói mais estados lógicos → E_L = 2κ·k_BTln2.
+Multiplicação: erro propaga proporcionalmente aos operandos.
 ω acumula geometricamente (soma UInt64 com wrap-around).
 """
 function *(A::ResilientNum{T}, B::ResilientNum{T}) where {T<:AbstractFloat}
-    v_c     = A.payload * B.payload
-    E_R     = _er(A.payload, B.payload, v_c)
-    E_L     = 2.0 * LANDAUER_ENERGY * K_NORM
-    Φ       = funcao_feedback(A.λ_adapt + B.λ_adapt, A.λ_damage + B.λ_damage)
-    ld_c    = (A.λ_damage + B.λ_damage + E_R + E_L) * Φ
-    la_c    = min(A.λ_adapt, B.λ_adapt)
-    omega_c = A.origin_track + B.origin_track          # wrap-around (UInt64)
-    return _finish(ResilientNum{T}(v_c, omega_c, ld_c, la_c))
+    v_c = A.payload * B.payload
+    exact_c = setprecision(BigFloat, BIG_PRECISION) do
+        A.exact * B.exact
+    end
+    ld_c = _real_error(v_c, exact_c)
+    ω_c = A.origin_track + B.origin_track
+    la_c = _inherit_budget(A.λ_adapt, A.exact, B.λ_adapt, B.exact, exact_c)
+    return _finish(ResilientNum{T}(v_c, exact_c, ω_c, ld_c, la_c))
 end
 
 """
-Divisão: amplificação assimétrica do dano
-
-    λ_d,C = ( λ_d,A/(|v_B|+ε) + λ_d,B·|v_C| + E_R + 3κ·k_BTln2 ) · Φ
-
-Correção sobre o original: `sign(0) == 0` em Julia faria `denominador = 0`
-(payload Inf) — agora usa `±ε` por sinal, preservando a singularidade sem
-estourar. ω evolui multiplicativamente mód 2⁶⁴ (inversível).
+Divisão: erro amplificado por denominadores pequenos.
+Divisão por zero com `exact ≠ 0`: payload = ±Inf, mas a mitigação
+**recupera** o melhor Float64 do resultado verdadeiro.
+ω evolui multiplicativamente mód 2⁶⁴ (inversível).
 """
 function /(A::ResilientNum{T}, B::ResilientNum{T}) where {T<:AbstractFloat}
-    denominador = abs(B.payload) < MERC_EPS ? (B.payload < 0 ? -MERC_EPS : MERC_EPS) :
-                                               B.payload
-    v_c     = A.payload / denominador
-    E_R     = Float64(abs(big(A.payload) / big(denominador) - big(v_c)))
-    E_L     = 3.0 * LANDAUER_ENERGY * K_NORM
-    Φ       = funcao_feedback(A.λ_adapt + B.λ_adapt, A.λ_damage + B.λ_damage)
-    ld_base = (A.λ_damage / (abs(B.payload) + MERC_EPS)) + (B.λ_damage * abs(v_c))
-    ld_c    = (ld_base + E_R + E_L) * Φ
-    la_c    = min(A.λ_adapt, B.λ_adapt)
-    ω_B     = big(B.origin_track | 0x01)               # força ímpar: inversível
-    omega_c = UInt64(mod(big(A.origin_track) * invmod(ω_B, big(2)^64), big(2)^64))
-    return _finish(ResilientNum{T}(v_c, omega_c, ld_c, la_c))
+    v_c = A.payload / B.payload
+    exact_c = setprecision(BigFloat, BIG_PRECISION) do
+        A.exact / B.exact
+    end
+    ld_c = _real_error(v_c, exact_c)
+    ω_B = big(B.origin_track | 0x01)
+    ω_c = UInt64(mod(big(A.origin_track) * invmod(ω_B, big(2)^64), big(2)^64))
+    la_c = _inherit_budget(A.λ_adapt, A.exact, B.λ_adapt, B.exact, exact_c)
+    return _finish(ResilientNum{T}(v_c, exact_c, ω_c, ld_c, la_c))
 end
 
 end # module

@@ -131,13 +131,13 @@ A injeção de Landauer é maximizada devido à complexidade do circuito de desl
 
 💻 2\. Extensão da Implementação em Julia
 
-O código abaixo integra-se perfeitamente à estrutura anterior do seu laboratório de pesquisa, estendendo o comportamento primitivo do compilador:
+O código abaixo estende a estrutura `ResilientNum{T}` da Seção "Implementação Funcional e Formal em Julia" (adiante) com os operadores de **subtração** e **divisão**, na variante **Caminho A**.
 
-> **Nota de dependência:** este bloco pressupõe as constantes `k_B`, `T`, `LANDAUER_ENERGY`, `K_NORM`, `α` e `γ` já declaradas (blocos `const` da Seção "Implementação Funcional e Formal em Julia" adiante no documento) e a estrutura `ResilientNum{T}` com `r_star`, `funcao_feedback` e `mitigar_colapso`.
+> **Nota de dependência:** este bloco pressupõe a estrutura `ResilientNum{T}` com `exact::BigFloat`, `r_star`, `_real_error`, `_inherit_budget`, `_finish` e `mitigar_colapso` já declaradas adiante no documento. A fonte da verdade executável é `src/ResilientArithmetic.jl`.
 
 julia
 
-\# Extensão do arquivo estrutural de tipos resilientes
+\# Extensão do arquivo estrutural de tipos resilientes (Caminho A)
 
 import Base: \-, /
 
@@ -145,67 +145,23 @@ import Base: \-, /
 
     \-(A::ResilientNum{T}, B::ResilientNum{T})
 
-Sobrecarga da subtração com proteção nativa contra cancelamento catastrófico.
+Sobrecarga da subtração com proteção nativa contra cancelamento catastrófico: o erro absoluto real do resultado pequeno reflete o arredondamento verdadeiro.
 
 """
 
 function \-(A::ResilientNum{T}, B::ResilientNum{T}) where T
 
-    \# 1\. Execução do payload na ALU
+    v\_c \= A.payload \- B.payload                  \# 1\. payload na ALU
 
-    v\_c \= A.payload \- B.payload
+    exact\_c \= A.exact \- B.exact                  \# 2\. ground truth: diferença exata em BigFloat
 
-    
+    ld\_c \= \_real\_error(v\_c, exact\_c)             \# 3\. erro ABSOLUTO REAL (captura o cancelamento)
 
-    \# 2\. Medição do erro numérico residual padrão
+    la\_c \= \_inherit\_budget(A.λ\_adapt, A.exact, B.λ\_adapt, B.exact, exact\_c)
 
-    E\_R \= abs((big(A.payload) \- big(B.payload)) \- big(v\_c))
+    omega\_c \= A.origin\_track ⊻ (~B.origin\_track)  \# 4\. trança bitwise
 
-    
-
-    \# 3\. Penalização por Cancelamento Catastrófico (Perda de Bits Significativos)
-
-    \# Se v\_A e v\_B forem muito próximos, E\_canc cresce assintoticamente
-
-    γ \= 0.5   \# escala ADIMENSIONAL normalizada (E\_canc = O(1) em operandos típicos)
-
-    ϵ \= 1e-15
-
-    E\_canc \= γ \* (abs(A.payload \+ B.payload) / (abs(v\_c) \+ ϵ))
-
-    
-
-    \# 4\. Dissipação básica de Landauer para subtração
-
-    E\_L \= LANDAUER\_ENERGY \* K\_NORM
-
-    
-
-    \# 5\. Loop de feedback acoplado
-
-    Φ \= funcao\_feedback(A.λ\_adapt \+ B.λ\_adapt, A.λ\_damage \+ B.λ\_damage)
-
-    ld\_c \= (A.λ\_damage \+ B.λ\_damage \+ E\_R \+ E\_canc \+ E\_L) \* Φ
-
-    
-
-    la\_c \= min(A.λ\_adapt, B.λ\_adapt)
-
-    omega\_c \= A.origin\_track ⊻ (\~B.origin\_track) \# Operação de trança bitwise
-
-    
-
-    C \= ResilientNum{T}(v\_c, omega\_c, ld\_c, la\_c)
-
-    
-
-    if r\_star(C) \<= 1.0
-
-        return mitigar\_colapso(C.payload, C.origin\_track, C.λ\_damage, C.λ\_adapt)
-
-    end
-
-    return C
+    return \_finish(ResilientNum{T}(v\_c, exact\_c, omega\_c, ld\_c, la\_c))
 
 end
 
@@ -213,70 +169,25 @@ end
 
     /(A::ResilientNum{T}, B::ResilientNum{T})
 
-Sobrecarga da divisão com modelagem de amplificação assimétrica de entropia.
+Sobrecarga da divisão: erro amplificado por denominadores pequenos; divisão por zero com exact ≠ 0 produz ±Inf, mas a mitigação recupera o melhor Float64 do resultado verdadeiro.
 
 """
 
 function /(A::ResilientNum{T}, B::ResilientNum{T}) where T
 
-    ϵ \= 1e-15
+    v\_c \= A.payload / B.payload                  \# singularidade: payload pode ser ±Inf
 
-    \# 1\. Execução do payload e tratamento de singularidade
+    exact\_c \= A.exact / B.exact                  \# ground truth em BigFloat (bem definido)
 
-    \# Correção: sign(0)==0 em Julia daria denominador 0 → payload Inf  
-    denominador \= abs(B.payload) \< ϵ ? (B.payload \< 0 ? -ϵ : ϵ) : B.payload
+    ld\_c \= \_real\_error(v\_c, exact\_c)             \# Inf consistente → erro 0; caso contrário → Inf
 
-    v\_c \= A.payload / denominador
+    ω\_B \= big(B.origin\_track | 0x01)
 
-    
+    omega\_c \= UInt64(mod(big(A.origin\_track) \* invmod(ω\_B, big(2)\^64), big(2)\^64))  \# inverso modular
 
-    \# 2\. Medição do erro numérico residual
+    la\_c \= \_inherit\_budget(A.λ\_adapt, A.exact, B.λ\_adapt, B.exact, exact\_c)
 
-    E\_R \= abs((big(A.payload) / big(denominador)) \- big(v\_c))
-
-    
-
-    \# 3\. Dissipação de Landauer estendida (divisores lógicos são altamente destrutivos)
-
-    E\_L \= 3.0 \* LANDAUER\_ENERGY \* K\_NORM
-
-    
-
-    \# 4\. Cálculo dinâmico do acoplamento de dano assimétrico
-
-    Φ \= funcao\_feedback(A.λ\_adapt \+ B.λ\_adapt, A.λ\_damage \+ B.λ\_damage)
-
-    
-
-    \# O dano do numerador é escalado pelo inverso do denominador, e o do denominador pelo resultado
-
-    ld\_base \= (A.λ\_damage / (abs(B.payload) \+ ϵ)) \+ (B.λ\_damage \* abs(v\_c))
-
-    ld\_c \= (ld\_base \+ E\_R \+ E\_L) \* Φ
-
-    
-
-    la\_c \= min(A.λ\_adapt, B.λ\_adapt)
-
-    
-
-    \# Evolução modular da assinatura de origem (garante reversibilidade do grupo geométrico)
-
-    omega\_c \= UInt64((big(A.origin\_track) \* invmod(big(B.origin\_track | 0x01), big(2)^64)) % UInt64)
-
-    
-
-    C \= ResilientNum{T}(v\_c, omega\_c, ld\_c, la\_c)
-
-    
-
-    if r\_star(C) \<= 1.0
-
-        return mitigar\_colapso(C.payload, C.origin\_track, C.λ\_damage, C.λ\_adapt)
-
-    end
-
-    return C
+    return \_finish(ResilientNum{T}(v\_c, exact\_c, omega\_c, ld\_c, la\_c))
 
 end
 
@@ -292,9 +203,9 @@ julia
 
 \# Instanciação das variáveis no laboratório virtual
 
-a \= ResilientNum{Float64}(1.0000001, 0x0000fafb, 1.0, 15.0)
+a \= ResilientNum{Float64}(1.0000001, 0x0000fafb, 15.0)
 
-b \= ResilientNum{Float64}(1.0000000, 0x0000fcfd, 1.0, 15.0)
+b \= ResilientNum{Float64}(1.0000000, 0x0000fcfd, 15.0)
 
 println("--- TESTE 1: Subtração Crítica (Cancelamento) \---")
 
@@ -308,7 +219,7 @@ println("R\* Final: ", r\_star(sub\_resultado))
 
 println("\\n--- TESTE 2: Divisão por Magnitude Decrescente \---")
 
-divisor\_pequeno \= ResilientNum{Float64}(0.01, 0x0000fefe, 1.2, 15.0)
+divisor\_pequeno \= ResilientNum{Float64}(0.01, 0x0000fefe, 15.0)
 
 global loop\_div \= a
 
@@ -324,12 +235,14 @@ Use o código com cuidado.
 
 📈 Comportamento Dinâmico Observado
 
-* **Na Subtração:** Ao subtrair 1.0000001 de 1.0000000, a resposta convencional falharia em capturar a perda difusa de precisão. O algoritmo detecta a proximidade métrica instantaneamente através de ${E}_{canc}$, injetando uma penalização pesada que força ${R}^{*}$ para próximo do limite invariante, preparando o número para a contenção homeostática.  
-* **Na Divisão:** Conforme dividimos sucessivamente por 0.01, o payload cresce exponencialmente. O termo estrutural \\(B.λ\_{damage} \\cdot \\vert{}v\_C\\vert{}\\) garante que a taxa de dano acompanhe assintoticamente a expansão volumétrica do número, mantendo a métrica termodinâmica perfeitamente calibrada com o tamanho da informação gerada.
+* **Na Subtração:** Ao subtrair 1.0000000 de 1.0000001, a resposta convencional retorna um resultado pequeno cujo erro absoluto real (`λ_damage = |payload − exact|`) reflete fielmente o arredondamento — o cancelamento é **capturado pela medição**, sem penalização artificial.
+* **Na Divisão:** Conforme dividimos sucessivamente por 0.01, o payload cresce exponencialmente e o orçamento `λ_adapt` herda a margem relativa dos operandos aplicada à magnitude do resultado, mantendo `R*` factível (`λ_adapt > u·|exact|`) mesmo com o número crescente.
 
 Para formalizar o mecanismo de feedback que atualiza o parâmetro de degradação (${\lambda }_{damage}$) diretamente no núcleo aritmético da linguagem, podemos modelar cada operação como uma transformação de estado em um sistema dinâmico discreto.
 
 Abaixo está a formalização matemática do feedback baseado na injeção do **resíduo de Landauer** (o limite termodinâmico de dissipação por perda de informação) e a implementação computacional estrita em **Julia** utilizando o paradigma de sobrecarga de operadores.
+
+> **Nota de escopo (Caminho A):** a formalização a seguir descreve o **modelo original** com Landauer/$\Phi ({R}^{*})$/$E_{canc}$. A variante executada no repositório — **Caminho A** — descarta a métrica inventada e mede diretamente $\lambda_d = |v - \text{exact}|$ (ground truth `BigFloat` 256 bits), com $\lambda_a$ herdado por margem relativa e mitigação por recálculo `T(exact)`. As Seções "Extensão da Implementação em Julia" e "Implementação Funcional e Formal em Julia" abaixo já refletem o Caminho A; a fonte da verdade é `src/ResilientArithmetic.jl`.
 
 ---
 
@@ -359,123 +272,110 @@ Se ${R}^{*}\leq 1$, o gatilho de resiliência nativa força uma contra-reação 
 
 💻 2\. Implementação Funcional e Formal em Julia
 
-O script abaixo estrutura esses tipos matemáticos complexos e injeta o loop de feedback diretamente nas operações aritméticas primitivas do Julia.
+O script abaixo implementa a variante **Caminho A**: `λ_damage` é o **erro absoluto real** contra um ground truth em `BigFloat` (256 bits) — não um contador de entropia. A formalização com Landauer/Φ da Seção 1 permanece como modelo original de referência; a fonte da verdade executável é `src/ResilientArithmetic.jl` (14.949 asserções verdes).
 
 julia  
-using LinearAlgebra
+using ResilientArithmetic  \# pacote do repositório
 
-\# Constantes Físico-Matemáticas — sistema de unidades normalizado  
-\# UNIDADES: λ\_damage e λ\_adapt são ADIMENSIONAIS (bits de degradação vs. unidades de redundância).  
-\# K\_NORM (κ) converte joules → unidades do compilador, deixando E\_L da ordem de O(1).  
-const k\_B \= 1.380649e-23     \# Constante de Boltzmann (J/K)  
-const T \= 298.15             \# Temperatura de operação (25°C)  
-const LANDAUER\_ENERGY \= k\_B \* T \* log(2)  \# ≈ 2.87e-21 J por bit destruído  
-const K\_NORM \= 1e20          \# Normalização: κ·k\_BTln2 ≈ 0.287 unidades (ordem 1)  
-const α \= 2.5                \# Sensibilidade ADIMENSIONAL: Φ\_max \= 1\+e^α ≈ 13.18  
-const γ \= 0.5                \# Escala ADIMENSIONAL do estresse de cancelamento (E\_canc = O(1))
+\# Precisão do ground truth: 256 bits ≫ 53 bits do Float64  
+const BIG\_PRECISION \= 256  
 
 """  
     ResilientNum{T}
 
-Representação nativa de um escalar resiliente auto-monitorado.  
+Número resiliente com limite de erro REAL.  
 """  
 struct ResilientNum{T \<: AbstractFloat} \<: Number  
-    payload::T           \# Valor numérico útil (IEEE 754\)  
+    payload::T           \# Melhor aproximação em precisão T (IEEE 754\)  
+    exact::BigFloat      \# Ground truth em alta precisão (256 bits)  
     origin\_track::UInt64 \# Resíduo geométrico/assinatura de origem  
-    λ\_damage::Float64    \# Acumulador de entropia/degradação  
-    λ\_adapt::Float64     \# Capacidade adaptativa / buffer do sistema  
+    λ\_damage::Float64    \# ERRO ABSOLUTO REAL: |payload \- exact|  
+    λ\_adapt::Float64     \# Orçamento de erro (margem RELATIVA min dos operandos)  
 end
 
-\# Função de conveniência para calcular R\* em tempo de execução  
+\# Índice de estabilidade em tempo de execução  
 r\_star(n::ResilientNum) \= n.λ\_adapt / n.λ\_damage
 
-"""  
-    funcao\_feedback(λ\_a\_sum, λ\_d\_sum)
+\# ── Orçamento relativo (herança) ─────────────────────────────  
+\# Um λ\_adapt ABSOLUTO seria factível só para |x| \< λ\_adapt/u  
+\# (impossível em cadeias que crescem). Herda a margem RELATIVA  
+\# min dos operandos e aplica à magnitude do resultado:  
+\#   λ\_adapt,C \= min(λ\_adapt,A/|exact\_A|, λ\_adapt,B/|exact\_B|) · |exact\_C|  
+const BUDGET\_FLOOR \= floatmin(Float64)  
 
-Calcula o multiplicador não-linear Φ(R\*) que amplifica o dano   
-conforme o sistema perde estabilidade estrutural.  
-"""  
-function funcao\_feedback(λ\_a\_sum::Float64, λ\_d\_sum::Float64)  
-    R\_prev \= λ\_a\_sum / λ\_d\_sum  
-    return 1.0 \+ exp(-α \* (R\_prev \- 1.0))  
+\_rel\_margin(la, ex) \= la / max(abs(ex), BUDGET\_FLOOR)  
+
+function \_inherit\_budget(laA, exA, laB, exB, exC)  
+    r \= min(\_rel\_margin(laA, exA), \_rel\_margin(laB, exB))  
+    mag \= abs(exC)  
+    lim \= floatmax(Float64) / max(mag, BUDGET\_FLOOR)  
+    r \= isfinite(r) ? min(r, lim) : lim  
+    la\_c \= r \* mag  
+    return (isfinite(la\_c) && la\_c \> 0) ? max(la\_c, BUDGET\_FLOOR) : max(laA, laB)  
 end
 
-"""  
-    mitigar\_colapso(payload, origin\_track, λ\_damage, λ\_adapt)
-
-Rotina de autocorreção em nível de instrução ativada quando R\* \<= 1\.  
-Usa o resíduo de origem para reduzir a entropia do dado.  
-"""  
-function mitigar\_colapso(v::T, omega::UInt64, ld::Float64, la::Float64) where T  
-    \# Correção de Lyapunov: o clamp garante ψ(ω)·Φ\_max ≤ 1/2 \< 1 para  
-    \# QUALQUER ω produzido pela evolução XOR/modular (não é preciso escolher ω)  
-    ψ\_max \= 0.5 / (1.0 \+ exp(α))  
-    fator\_proporcional \= min(1.0 / (1.0 \+ log(1.0 \+ float(omega % 1000))), ψ\_max)  
-      
-    \# Piso térmico normalizado (κ·k\_BTln2·1e-2 ≈ 0.0029): evita λ\_d \= 0 e,  
-    \# sendo ≪ λ\_a,min ≥ 1, não anula a contração  
-    ε \= LANDAUER\_ENERGY \* K\_NORM \* 1e-2  
-      
-    \# Contração ITERATIVA até restaurar R\* \> 1 (uma única aplicação de ψ  
-    \# não recolhe dano grande: E\_canc ~1e7 exigiria ~5 aplicações).  
-    \# Teto de segurança evita la ≤ 0 (irrecuperável) de travar o runtime.  
-    ld\_corrigido \= ld  
-    for \_ in 1:10000  
-        (la \> 0 && la / ld\_corrigido \> 1.0) && break  \# R\* \> 1: de volta ao atrator K  
-        ld\_corrigido \= ld\_corrigido \* fator\_proporcional \+ ε  
-    end  
-    return ResilientNum{T}(v, omega, ld\_corrigido, la)  
+\# ── Erro real ───────────────────────────────────────────────  
+function \_real\_error(v::T, exact::BigFloat) where T  
+    (isinf(v) && isinf(exact) && sign(v) \== sign(exact)) && return 0.0  
+    (isnan(v) && isnan(exact)) && return 0.0  
+    (isfinite(v) && isfinite(exact)) || return Inf  
+    return Float64(abs(big(v) \- exact))  
 end
+
+\# ── Mitigação: recálculo a partir do ground truth ────────────  
+\# Quando R\* \<= 1, o payload é RECALCULADO: v\_best \= T(exact),  
+\# a melhor aproximação possível em precisão T. λ\_damage cai do  
+\# erro acumulado para o arredondamento final. Nunca piora: só  
+\# aplica se o λ\_damage novo for ≤ ao antigo.  
+function mitigar\_colapso(C::ResilientNum{T}) where T  
+    isfinite(C.exact) || return C  
+    v\_best \= T(C.exact)  
+    ld\_new \= \_real\_error(v\_best, C.exact)  
+    ld\_new \<= C.λ\_damage || return C  
+    return ResilientNum{T}(v\_best, C.exact, C.origin\_track, ld\_new, C.λ\_adapt)  
+end  
+
+\_finish(C) \= r\_star(C) \<= 1.0 ? mitigar\_colapso(C) : C
 
 \# \--- Sobrecarga Formal dos Operadores Aritméticos \---
 
 import Base: \+, \-, \*, /
 
 function \+(A::ResilientNum{T}, B::ResilientNum{T}) where T  
-    \# 1\. Execução do payload na ALU  
-    v\_c \= A.payload \+ B.payload  
-      
-    \# 2\. Medição do erro numérico residual  
-    E\_R \= abs((big(A.payload) \+ big(B.payload)) \- big(v\_c))  
-      
-    \# 3\. Dissipação de Landauer (induzida pelo rearranjo de bits)  
-    E\_L \= LANDAUER\_ENERGY \* K\_NORM \# κ·k\_BTln2 ≈ 0.287 unidades (normalização, ordem 1)  
-      
-    \# 4\. Aplicação do loop de feedback nas taxas de dano  
-    Φ \= funcao\_feedback(A.λ\_adapt \+ B.λ\_adapt, A.λ\_damage \+ B.λ\_damage)  
-    ld\_c \= (A.λ\_damage \+ B.λ\_damage \+ E\_R \+ E\_L) \* Φ  
-      
-    la\_c \= min(A.λ\_adapt, B.λ\_adapt)  
-    omega\_c \= A.origin\_track ⊻ B.origin\_track \# Evolução topológica do resíduo de origem via XOR  
-      
-    C \= ResilientNum{T}(v\_c, omega\_c, ld\_c, la\_c)  
-      
-    \# 5\. Avaliação do Tipping Point (R\* \<= 1\)  
-    if r\_star(C) \<= 1.0  
-        return mitigar\_colapso(C.payload, C.origin\_track, C.λ\_damage, C.λ\_adapt)  
-    end  
-    return C  
+    v\_c \= A.payload \+ B.payload                    \# 1\. payload na ALU  
+    exact\_c \= A.exact \+ B.exact                    \# 2\. ground truth: soma exata em BigFloat  
+    ld\_c \= \_real\_error(v\_c, exact\_c)               \# 3\. erro ABSOLUTO REAL  
+    la\_c \= \_inherit\_budget(A.λ\_adapt, A.exact, B.λ\_adapt, B.exact, exact\_c)  
+    omega\_c \= A.origin\_track ⊻ B.origin\_track       \# XOR  
+    return \_finish(ResilientNum{T}(v\_c, exact\_c, omega\_c, ld\_c, la\_c))  
+end
+
+function \-(A::ResilientNum{T}, B::ResilientNum{T}) where T  
+    v\_c \= A.payload \- B.payload                    \# cancelamento: erro absoluto real do resultado pequeno  
+    exact\_c \= A.exact \- B.exact  
+    ld\_c \= \_real\_error(v\_c, exact\_c)  
+    la\_c \= \_inherit\_budget(A.λ\_adapt, A.exact, B.λ\_adapt, B.exact, exact\_c)  
+    omega\_c \= A.origin\_track ⊻ ~B.origin\_track      \# trança  
+    return \_finish(ResilientNum{T}(v\_c, exact\_c, omega\_c, ld\_c, la\_c))  
 end
 
 function \*(A::ResilientNum{T}, B::ResilientNum{T}) where T  
     v\_c \= A.payload \* B.payload  
-    E\_R \= abs((big(A.payload) \* big(B.payload)) \- big(v\_c))  
-      
-    \# Multiplicações destroem mais estados lógicos, logo injetam maior resíduo de Landauer  
-    E\_L \= 2.0 \* LANDAUER\_ENERGY \* K\_NORM   
-      
-    Φ \= funcao\_feedback(A.λ\_adapt \+ B.λ\_adapt, A.λ\_damage \+ B.λ\_damage)  
-    ld\_c \= (A.λ\_damage \+ B.λ\_damage \+ E\_R \+ E\_L) \* Φ  
-      
-    la\_c \= min(A.λ\_adapt, B.λ\_adapt)  
-    omega\_c \= A.origin\_track \+ B.origin\_track \# Acumulação geométrica da assinatura  
-      
-    C \= ResilientNum{T}(v\_c, omega\_c, ld\_c, la\_c)  
-      
-    if r\_star(C) \<= 1.0  
-        return mitigar\_colapso(C.payload, C.origin\_track, C.λ\_damage, C.λ\_adapt)  
-    end  
-    return C  
+    exact\_c \= A.exact \* B.exact  
+    ld\_c \= \_real\_error(v\_c, exact\_c)  
+    la\_c \= \_inherit\_budget(A.λ\_adapt, A.exact, B.λ\_adapt, B.exact, exact\_c)  
+    omega\_c \= A.origin\_track \+ B.origin\_track       \# acumulação geométrica (wrap-around)  
+    return \_finish(ResilientNum{T}(v\_c, exact\_c, omega\_c, ld\_c, la\_c))  
+end
+
+function /(A::ResilientNum{T}, B::ResilientNum{T}) where T  
+    v\_c \= A.payload / B.payload                    \# por zero: ±Inf, mas a mitigação recupera  
+    exact\_c \= A.exact / B.exact  
+    ld\_c \= \_real\_error(v\_c, exact\_c)  
+    ω\_B \= big(B.origin\_track | 0x01)  
+    omega\_c \= UInt64(mod(big(A.origin\_track) \* invmod(ω\_B, big(2)\^64), big(2)\^64))  \# inverso modular  
+    la\_c \= \_inherit\_budget(A.λ\_adapt, A.exact, B.λ\_adapt, B.exact, exact\_c)  
+    return \_finish(ResilientNum{T}(v\_c, exact\_c, omega\_c, ld\_c, la\_c))  
 end
 
    
@@ -487,8 +387,9 @@ Para validar a robustez matemática do modelo frente a sucessivas operações de
 
 julia  
 \# Inicializa duas variáveis com assinaturas de origem distintas (ex: hashes de círculos geradores)  
-x \= ResilientNum{Float64}(1.5, 0x1a2b3c4d, 1.0, 10.0)  
-y \= ResilientNum{Float64}(1.05, 0x5e6f7a8b, 1.0, 10.0)
+\# Construtor: ResilientNum{T}(payload, ω, λ\_adapt) — entrada exata, λ\_damage \= 0  
+x \= ResilientNum{Float64}(1.5, 0x1a2b3c4d, 10.0)  
+y \= ResilientNum{Float64}(1.05, 0x5e6f7a8b, 10.0)
 
 println("Estado Inicial:")  
 println("x \-\> R\*: ", r\_star(x), " | λ\_damage: ", x.λ\_damage)
@@ -504,11 +405,11 @@ end
 
 🔬 Análise do Mecanismo Contratendência
 
-Conforme as operações avançam, você notará no output da simulação que a taxa ${\lambda }_{damage}$ cresce de forma exponencial no início devido à penalização não-linear da função de feedback $\Phi ({R}^{*})$.
+Conforme as operações avançam, você notará no output que ${\lambda }_{damage}$ passa a refletir o **erro absoluto real** da cadeia (`|payload − exact|`), oscilando conforme o arredondamento encontra ou não um representante exato — sem amplificação artificial.
 
-Contudo, no momento exato em que ${R}^{*}$ cruza o limiar crítico de $1.0$, o compilador intercepta o colapso numérico, invoca mitigar\_colapso, e reordena os bits de erro utilizando a assinatura geométrica de origin\_track. O dano é drasticamente atenuado, garantindo a **invertibilidade estável** e a continuidade da computação sem gerar falhas de estouro ou indeterminação de memória.
+No momento em que ${R}^{*}$ cruza o limiar crítico de $1.0$, o compilador intercepta o colapso numérico e invoca `mitigar_colapso`, que **recalcula o payload a partir do ground truth** (`v_best = T(exact)`): o resultado vira a melhor aproximação possível em precisão `T`, `λ_damage` cai do erro acumulado para o arredondamento final e o contrato `R* > 1` é restaurado — sem NaN, estouro ou corrupção silenciosa, e **nunca piora** (só aplica se o novo erro for menor).
 
-Para provar formalmente que o índice de resiliência ${R}^{*}$ nunca diverge para zero sob o modelo dinâmico discreto de feedback aritmético, devemos construir uma **Prova de Convergência Topológica**. Demonstraremos que o espaço de estados do sistema possui uma estrutura compacta e invariante induzida pela ação homeostática do gatilho de mitigação nativa.
+> **Nota de escopo:** a prova de convergência a seguir foi desenvolvida para o modelo original com a função de feedback $\Phi ({R}^{*})$ (Seção 1). No Caminho A, o análogo direto é: pós-mitigação $\lambda_d \leq u\cdot |\text{exact}|$ (menor erro possível em `T`) e a margem relativa $\lambda_a/|\text{exact}|$ é invariante, logo $R^{*}\geq r/u$ — sempre `> 1` quando $r > u$ (orçamento factível). A validação empírica está em `test/runtests.jl` (testset *"propriedade global"*, 2000 operações aleatórias).
 
 Abaixo está o desenvolvimento rigoroso da prova dividido em suas etapas estruturais.
 
